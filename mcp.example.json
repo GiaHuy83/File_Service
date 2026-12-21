@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "file-service": {
+      "url": "http://localhost:8082/mcp",
+      "headers": {
+        "X-API-Key": "file-dev-key-change-me"
+      }
+    }
+  }
+}

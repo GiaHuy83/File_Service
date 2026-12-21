@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: file-service
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8082"
+      - key: LOG_FORMAT
+        value: json
+      - key: DB_SCHEMA
+        value: files
+      - key: DB_AUTO_MIGRATE
+        value: "true"
+      - key: DEFAULT_STORAGE_PROVIDER
+        value: supabase
+      - key: API_KEYS
+        generateValue: true
+      # Reuse the same Supabase PostgreSQL DATABASE_URL as Auth/Payment/Notification:
+      # - key: DATABASE_URL
+      #   sync: false
