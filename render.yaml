@@ -17,6 +17,9 @@ services:
         value: supabase
       - key: API_KEYS
         generateValue: true
-      # Reuse the same Supabase PostgreSQL DATABASE_URL as Auth/Payment/Notification:
-      # - key: DATABASE_URL
+      # Optional dedicated key to encrypt stored provider credentials (falls back to first entry in API_KEYS):
+      # - key: CONFIG_ENCRYPTION_KEY
       #   sync: false
+      # Reuse the same Supabase PostgreSQL DATABASE_URL as Auth/Payment/Notification:
+      - key: DATABASE_URL
+        sync: false

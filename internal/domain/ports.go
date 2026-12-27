@@ -26,7 +26,7 @@ type FileRepository interface {
 	GetFileByID(ctx context.Context, id string) (*FileRecord, error)
 	MarkReady(ctx context.Context, id string, actualSize int64, actualMIME string) (*FileRecord, error)
 	MarkSoftDeleted(ctx context.Context, id string) error
-	MarkExpired(ctx context.Context, id string) error
+	MarkExpired(ctx context.Context, id string) (bool, error)
 	ListPendingOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]*FileRecord, error)
 	ListFiles(ctx context.Context, filter ListFilesFilter) ([]*FileRecord, int64, error)
 	GetStats(ctx context.Context) (*FileStats, error)

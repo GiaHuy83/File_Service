@@ -52,6 +52,9 @@ func New(cfg Config, httpClient *http.Client) (*Adapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid R2 endpoint %q: %w", ep, err)
 	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, fmt.Errorf("invalid R2 endpoint %q: must use http or https with a valid host", ep)
+	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
@@ -119,7 +122,7 @@ func (a *Adapter) GetPublicURL(bucket, key string) string {
 	if a.cfg.PublicBaseURL != "" {
 		return a.cfg.PublicBaseURL + "/" + cleanKey
 	}
-	return fmt.Sprintf("%s/%s/%s", strings.TrimRight(a.endpoint.String(), "/"), a.resolveBucket(bucket), cleanKey)
+	return fmt.Sprintf("%s/%s/%s", strings.TrimRight(a.endpoint.String(), "/"), s3Escape(a.resolveBucket(bucket)), cleanKey)
 }
 
 // HeadObject executes a SigV4-signed HEAD request against Cloudflare R2 to verify existence,
@@ -172,7 +175,7 @@ func (a *Adapter) DeleteObject(ctx context.Context, bucket, key string) error {
 }
 
 func (a *Adapter) canonicalPath(bucket, key string) string {
-	segs := []string{bucket}
+	segs := []string{s3Escape(bucket)}
 	for _, s := range strings.Split(strings.TrimLeft(key, "/"), "/") {
 		if s != "" {
 			segs = append(segs, s3Escape(s))

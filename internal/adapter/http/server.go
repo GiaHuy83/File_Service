@@ -154,6 +154,9 @@ func (s *Server) handleCleanupPending(w http.ResponseWriter, r *http.Request) {
 	hours := 24
 	if raw := strings.TrimSpace(r.URL.Query().Get("older_than_hours")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			if parsed > 87600 {
+				parsed = 87600
+			}
 			hours = parsed
 		}
 	}

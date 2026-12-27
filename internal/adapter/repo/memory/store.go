@@ -78,18 +78,19 @@ func (s *Store) MarkSoftDeleted(_ context.Context, id string) error {
 	return nil
 }
 
-func (s *Store) MarkExpired(_ context.Context, id string) error {
+func (s *Store) MarkExpired(_ context.Context, id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f, ok := s.files[id]
 	if !ok {
-		return domain.ErrFileNotFound
+		return false, domain.ErrFileNotFound
 	}
-	if f.Status == domain.StatusPending {
-		f.Status = domain.StatusExpired
-		f.UpdatedAt = time.Now().UTC()
+	if f.Status != domain.StatusPending || f.DeletedAt != nil {
+		return false, nil
 	}
-	return nil
+	f.Status = domain.StatusExpired
+	f.UpdatedAt = time.Now().UTC()
+	return true, nil
 }
 
 func (s *Store) ListPendingOlderThan(_ context.Context, cutoff time.Time, limit int) ([]*domain.FileRecord, error) {

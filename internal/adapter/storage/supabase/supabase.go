@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -54,7 +55,7 @@ func (a *Adapter) GenerateUploadURL(ctx context.Context, bucket, key, contentTyp
 	if a.cfg.ProjectURL == "" || a.cfg.ServiceRoleKey == "" {
 		return nil, fmt.Errorf("%w: Supabase Storage URL or Service Role Key is not configured", domain.ErrStorageFailure)
 	}
-	b := a.resolveBucket(bucket)
+	b := url.PathEscape(a.resolveBucket(bucket))
 	cleanKey := strings.TrimLeft(key, "/")
 	endpoint := fmt.Sprintf("%s/storage/v1/object/upload/sign/%s/%s", a.cfg.ProjectURL, b, cleanKey)
 
@@ -109,7 +110,7 @@ func (a *Adapter) GenerateDownloadURL(ctx context.Context, bucket, key string, e
 	if a.cfg.ProjectURL == "" || a.cfg.ServiceRoleKey == "" {
 		return "", fmt.Errorf("%w: Supabase Storage credentials are not configured", domain.ErrStorageFailure)
 	}
-	b := a.resolveBucket(bucket)
+	b := url.PathEscape(a.resolveBucket(bucket))
 	cleanKey := strings.TrimLeft(key, "/")
 	expSec := int(expiresIn.Seconds())
 	if expSec <= 0 {
@@ -152,12 +153,12 @@ func (a *Adapter) GenerateDownloadURL(ctx context.Context, bucket, key string, e
 // GetPublicURL returns the public Supabase Storage bucket URL.
 func (a *Adapter) GetPublicURL(bucket, key string) string {
 	return fmt.Sprintf("%s/storage/v1/object/public/%s/%s",
-		a.cfg.ProjectURL, a.resolveBucket(bucket), strings.TrimLeft(key, "/"))
+		a.cfg.ProjectURL, url.PathEscape(a.resolveBucket(bucket)), strings.TrimLeft(key, "/"))
 }
 
 // HeadObject calls HEAD /storage/v1/object/authenticated/{bucket}/{key} with Service Role Key.
 func (a *Adapter) HeadObject(ctx context.Context, bucket, key string) (*domain.ObjectMetadata, error) {
-	b := a.resolveBucket(bucket)
+	b := url.PathEscape(a.resolveBucket(bucket))
 	cleanKey := strings.TrimLeft(key, "/")
 	endpoint := fmt.Sprintf("%s/storage/v1/object/authenticated/%s/%s", a.cfg.ProjectURL, b, cleanKey)
 
@@ -192,7 +193,7 @@ func (a *Adapter) HeadObject(ctx context.Context, bucket, key string) (*domain.O
 
 // DeleteObject calls DELETE /storage/v1/object/{bucket}/{key}.
 func (a *Adapter) DeleteObject(ctx context.Context, bucket, key string) error {
-	b := a.resolveBucket(bucket)
+	b := url.PathEscape(a.resolveBucket(bucket))
 	cleanKey := strings.TrimLeft(key, "/")
 	endpoint := fmt.Sprintf("%s/storage/v1/object/%s/%s", a.cfg.ProjectURL, b, cleanKey)
 

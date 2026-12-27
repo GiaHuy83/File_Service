@@ -2,6 +2,7 @@ package httpserver_test
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -72,5 +73,21 @@ func TestHTTP_ConsoleHotReloadAndMCP(t *testing.T) {
 	apiSrv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /mcp = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Huge older_than_hours must clamp safely and never expire a fresh pending upload.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/internal/cleanup-pending?older_than_hours=999999999", nil)
+	req.Header.Set("X-API-Key", "file-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST cleanup-pending = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	items, _, err := svc.ListFiles(context.Background(), domain.ListFilesFilter{Status: domain.StatusPending})
+	if err != nil {
+		t.Fatalf("ListFiles: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected fresh pending upload to remain PENDING after huge older_than_hours, got %d items", len(items))
 	}
 }

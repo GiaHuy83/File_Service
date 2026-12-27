@@ -39,9 +39,21 @@ func (r *Registry) Register(p domain.StorageProvider) error {
 }
 
 func (r *Registry) Unregister(name string) {
+	key := strings.ToLower(strings.TrimSpace(name))
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.providers, strings.ToLower(strings.TrimSpace(name)))
+	delete(r.providers, key)
+	if r.defaultProvider == key {
+		r.defaultProvider = ""
+		if len(r.providers) > 0 {
+			names := make([]string, 0, len(r.providers))
+			for k := range r.providers {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			r.defaultProvider = names[0]
+		}
+	}
 }
 
 func (r *Registry) SetDefault(name string) {

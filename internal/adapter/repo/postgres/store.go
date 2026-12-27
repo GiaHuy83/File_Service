@@ -167,10 +167,17 @@ func (s *Store) MarkSoftDeleted(ctx context.Context, id string) error {
 	return err
 }
 
-func (s *Store) MarkExpired(ctx context.Context, id string) error {
-	q := fmt.Sprintf(`UPDATE %s SET status = 'EXPIRED', updated_at = NOW() WHERE id = $1 AND status = 'PENDING'`, s.tbl("files"))
-	_, err := s.db.ExecContext(ctx, q, id)
-	return err
+func (s *Store) MarkExpired(ctx context.Context, id string) (bool, error) {
+	q := fmt.Sprintf(`UPDATE %s SET status = 'EXPIRED', updated_at = NOW() WHERE id = $1 AND status = 'PENDING' AND deleted_at IS NULL`, s.tbl("files"))
+	res, err := s.db.ExecContext(ctx, q, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func (s *Store) ListPendingOlderThan(ctx context.Context, cutoff time.Time, limit int) ([]*domain.FileRecord, error) {
@@ -295,8 +302,17 @@ func (s *Store) UpsertProviderConfig(ctx context.Context, rec domain.ProviderCon
 	if err != nil {
 		return err
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	provider := strings.ToLower(rec.Provider)
 	if rec.IsDefault {
-		_, _ = s.db.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET is_default = FALSE WHERE provider <> $1`, s.tbl("provider_configs")), strings.ToLower(rec.Provider))
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET is_default = FALSE WHERE provider <> $1`, s.tbl("provider_configs")), provider); err != nil {
+			return err
+		}
 	}
 	q := fmt.Sprintf(`INSERT INTO %s (provider, enabled, is_default, config, updated_at)
 		VALUES ($1,$2,$3,$4,NOW())
@@ -305,8 +321,10 @@ func (s *Store) UpsertProviderConfig(ctx context.Context, rec domain.ProviderCon
 			is_default = EXCLUDED.is_default,
 			config = EXCLUDED.config,
 			updated_at = NOW()`, s.tbl("provider_configs"))
-	_, err = s.db.ExecContext(ctx, q, strings.ToLower(rec.Provider), rec.Enabled, rec.IsDefault, cfgJSON)
-	return err
+	if _, err := tx.ExecContext(ctx, q, provider, rec.Enabled, rec.IsDefault, cfgJSON); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) GetProviderConfig(ctx context.Context, provider string) (*domain.ProviderConfigRecord, error) {
@@ -322,7 +340,11 @@ func (s *Store) GetProviderConfig(ctx context.Context, provider string) (*domain
 		}
 		return nil, err
 	}
-	rec.Config = decryptConfigJSON(cfgBytes)
+	cfg, err := decryptConfigJSON(cfgBytes)
+	if err != nil {
+		return nil, fmt.Errorf("provider %s: %w", rec.Provider, err)
+	}
+	rec.Config = cfg
 	return &rec, nil
 }
 
@@ -340,7 +362,11 @@ func (s *Store) ListProviderConfigs(ctx context.Context) ([]domain.ProviderConfi
 		if err := rows.Scan(&rec.Provider, &rec.Enabled, &rec.IsDefault, &cfgBytes, &rec.UpdatedAt); err != nil {
 			return nil, err
 		}
-		rec.Config = decryptConfigJSON(cfgBytes)
+		cfg, err := decryptConfigJSON(cfgBytes)
+		if err != nil {
+			return nil, fmt.Errorf("provider %s: %w", rec.Provider, err)
+		}
+		rec.Config = cfg
 		out = append(out, rec)
 	}
 	return out, rows.Err()

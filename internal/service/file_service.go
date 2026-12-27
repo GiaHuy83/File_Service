@@ -4,10 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"file-service/internal/adapter/storage"
@@ -15,6 +19,8 @@ import (
 	supastorage "file-service/internal/adapter/storage/supabase"
 	"file-service/internal/domain"
 )
+
+var validBucketRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,62}$`)
 
 // FileService orchestrates the Presigned Direct-to-Storage upload lifecycle,
 // HeadObject verification, provider routing (R2 / Supabase coexistence),
@@ -25,6 +31,8 @@ type FileService struct {
 	validator         *domain.Validator
 	uploadURLExpiry   time.Duration
 	downloadURLExpiry time.Duration
+	httpClient        *http.Client
+	configMu          sync.Mutex
 	logger            *slog.Logger
 }
 
@@ -51,6 +59,7 @@ func NewFileService(
 		validator:         validator,
 		uploadURLExpiry:   uploadExpiry,
 		downloadURLExpiry: downloadExpiry,
+		httpClient:        &http.Client{Timeout: 15 * time.Second},
 		logger:            logger,
 	}
 }
@@ -89,6 +98,9 @@ func (s *FileService) PresignUpload(ctx context.Context, req domain.PresignUploa
 	}
 	if bucket == "" {
 		return nil, fmt.Errorf("%w: bucket is required", domain.ErrInvalidInput)
+	}
+	if !validBucketRe.MatchString(bucket) {
+		return nil, fmt.Errorf("%w: invalid bucket name", domain.ErrInvalidInput)
 	}
 
 	tenant := strings.TrimSpace(req.TenantID)
@@ -165,20 +177,26 @@ func (s *FileService) ConfirmUpload(ctx context.Context, fileID string) (*domain
 	}
 
 	actualSize := meta.SizeBytes
-	if actualSize <= 0 {
-		actualSize = rec.SizeBytes
-	}
 	actualMIME := strings.TrimSpace(meta.ContentType)
-	if actualMIME != "" {
-		// Validate actual uploaded MIME against allowlist
-		if err := s.validator.ValidateUpload(actualMIME, actualSize); err != nil {
-			// Delete mismatched/disallowed object immediately to prevent abuse
-			_ = prov.DeleteObject(ctx, rec.Bucket, rec.ObjectKey)
-			return nil, fmt.Errorf("%w: %v", domain.ErrMetadataMismatch, err)
+	mimeToCheck := actualMIME
+	if mimeToCheck == "" {
+		mimeToCheck = rec.MIMEType
+	}
+	if err := s.validator.ValidateUpload(mimeToCheck, actualSize); err != nil {
+		// Delete mismatched/disallowed/empty object immediately to prevent abuse
+		if delErr := prov.DeleteObject(ctx, rec.Bucket, rec.ObjectKey); delErr != nil {
+			s.logger.Warn("failed to delete rejected upload", "file_id", rec.ID, "provider", rec.Provider, "err", delErr)
 		}
+		return nil, fmt.Errorf("%w: %v", domain.ErrMetadataMismatch, err)
 	}
 
-	return s.repo.MarkReady(ctx, rec.ID, actualSize, actualMIME)
+	updated, err := s.repo.MarkReady(ctx, rec.ID, actualSize, actualMIME)
+	if errors.Is(err, domain.ErrInvalidFileState) {
+		if cur, getErr := s.repo.GetFileByID(ctx, fileID); getErr == nil && cur.Status == domain.StatusReady && cur.DeletedAt == nil {
+			return cur, nil // Concurrent idempotent confirm succeeded
+		}
+	}
+	return updated, err
 }
 
 // GetFileURL returns the public CDN URL (if PUBLIC) or a short-lived presigned GET URL (if PRIVATE),
@@ -247,24 +265,28 @@ func (s *FileService) CleanupPending(ctx context.Context, olderThan time.Duratio
 		olderThan = 24 * time.Hour
 	}
 	cutoff := time.Now().UTC().Add(-olderThan)
-	stale, err := s.repo.ListPendingOlderThan(ctx, cutoff, 200)
+	stale, err := s.repo.ListPendingOlderThan(ctx, cutoff, 50)
 	if err != nil {
 		return nil, err
 	}
 
 	res := &domain.CleanupResult{Scanned: len(stale)}
 	for _, f := range stale {
-		if prov, err := s.registry.Get(f.Provider); err == nil {
-			if delErr := prov.DeleteObject(ctx, f.Bucket, f.ObjectKey); delErr != nil {
-				res.Errors = append(res.Errors, fmt.Sprintf("%s: delete stray object: %v", f.ID, delErr))
-				continue
-			}
-		}
-		if err := s.repo.MarkExpired(ctx, f.ID); err != nil {
+		expired, err := s.repo.MarkExpired(ctx, f.ID)
+		if err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: mark expired: %v", f.ID, err))
 			continue
 		}
+		if !expired {
+			// Concurrently confirmed or deleted; never remove its live cloud object.
+			continue
+		}
 		res.Expired++
+		if prov, err := s.registry.Get(f.Provider); err == nil {
+			if delErr := prov.DeleteObject(ctx, f.Bucket, f.ObjectKey); delErr != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: delete stray object: %v", f.ID, delErr))
+			}
+		}
 	}
 	return res, nil
 }
@@ -331,11 +353,17 @@ func (s *FileService) SaveProviderConfig(ctx context.Context, providerName strin
 		return fmt.Errorf("%w: unsupported storage provider %q", domain.ErrInvalidInput, providerName)
 	}
 
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
 	merged := defaultProviderFields(name)
-	if existing, err := s.repo.GetProviderConfig(ctx, name); err == nil {
+	existing, err := s.repo.GetProviderConfig(ctx, name)
+	if err == nil {
 		for k, v := range existing.Config {
 			merged[k] = v
 		}
+	} else if !errors.Is(err, domain.ErrProviderNotFound) {
+		return err
 	}
 	for k, v := range incoming {
 		trimmed := strings.TrimSpace(v)
@@ -351,58 +379,83 @@ func (s *FileService) SaveProviderConfig(ctx context.Context, providerName strin
 		IsDefault: isDefault,
 		Config:    merged,
 	}
+	adapter, err := s.buildProviderAdapter(rec)
+	if err != nil {
+		return err
+	}
 	if err := s.repo.UpsertProviderConfig(ctx, rec); err != nil {
 		return err
 	}
-	return s.applyProviderConfig(rec)
+	s.registerProviderAdapter(rec, adapter)
+	return nil
 }
 
 func (s *FileService) LoadProvidersFromDB(ctx context.Context) error {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
 	configs, err := s.repo.ListProviderConfigs(ctx)
 	if err != nil {
 		return err
 	}
 	for _, rec := range configs {
-		if err := s.applyProviderConfig(rec); err != nil {
+		adapter, err := s.buildProviderAdapter(rec)
+		if err != nil {
 			s.logger.Warn("failed to apply storage provider config", "provider", rec.Provider, "err", err)
+			continue
 		}
+		s.registerProviderAdapter(rec, adapter)
 	}
 	return nil
 }
 
-func (s *FileService) applyProviderConfig(rec domain.ProviderConfigRecord) error {
+func (s *FileService) buildProviderAdapter(rec domain.ProviderConfigRecord) (domain.StorageProvider, error) {
 	if !rec.Enabled {
-		s.registry.Unregister(rec.Provider)
-		s.logger.Info("storage provider disabled", "provider", rec.Provider)
-		return nil
+		return nil, nil
 	}
-	httpClient := &http.Client{Timeout: 15 * time.Second}
 	switch rec.Provider {
 	case "r2":
-		ad, err := r2.New(r2.Config{
+		if strings.TrimSpace(rec.Config["access_key_id"]) == "" || strings.TrimSpace(rec.Config["secret_access_key"]) == "" {
+			return nil, fmt.Errorf("%w: r2 access_key_id and secret_access_key are required when enabled", domain.ErrInvalidInput)
+		}
+		return r2.New(r2.Config{
 			AccountID:       rec.Config["account_id"],
 			Endpoint:        rec.Config["endpoint"],
 			AccessKeyID:     rec.Config["access_key_id"],
 			SecretAccessKey: rec.Config["secret_access_key"],
 			Bucket:          rec.Config["bucket"],
 			PublicBaseURL:   rec.Config["public_base_url"],
-		}, httpClient)
-		if err != nil {
-			return err
-		}
-		_ = s.registry.Register(ad)
+		}, s.httpClient)
 	case "supabase":
-		_ = s.registry.Register(supastorage.New(supastorage.Config{
-			ProjectURL:     rec.Config["project_url"],
+		projectURL := strings.TrimSpace(rec.Config["project_url"])
+		parsed, err := url.Parse(projectURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return nil, fmt.Errorf("%w: supabase project_url must be a valid http(s) URL when enabled", domain.ErrInvalidInput)
+		}
+		if strings.TrimSpace(rec.Config["service_role_key"]) == "" {
+			return nil, fmt.Errorf("%w: supabase service_role_key is required when enabled", domain.ErrInvalidInput)
+		}
+		return supastorage.New(supastorage.Config{
+			ProjectURL:     projectURL,
 			ServiceRoleKey: rec.Config["service_role_key"],
 			Bucket:         rec.Config["bucket"],
-		}, httpClient))
+		}, s.httpClient), nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported storage provider %q", domain.ErrInvalidInput, rec.Provider)
 	}
+}
+
+func (s *FileService) registerProviderAdapter(rec domain.ProviderConfigRecord, adapter domain.StorageProvider) {
+	if !rec.Enabled || adapter == nil {
+		s.registry.Unregister(rec.Provider)
+		s.logger.Info("storage provider disabled", "provider", rec.Provider)
+		return
+	}
+	_ = s.registry.Register(adapter)
 	if rec.IsDefault {
 		s.registry.SetDefault(rec.Provider)
 	}
 	s.logger.Info("storage provider hot-reloaded", "provider", rec.Provider, "default", rec.IsDefault)
-	return nil
 }
 
 func defaultProviderFields(name string) map[string]string {

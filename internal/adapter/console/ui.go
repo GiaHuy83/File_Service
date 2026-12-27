@@ -250,6 +250,15 @@ const consoleHTML = `<!DOCTYPE html>
       setTimeout(() => el.classList.add("hidden"), 3500);
     }
 
+    function escHTML(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function fmtBytes(b) {
       if (!b) return "0 B";
       const units = ["B", "KB", "MB", "GB"];
@@ -323,24 +332,31 @@ const consoleHTML = `<!DOCTYPE html>
           return;
         }
         tbody.innerHTML = data.items.map(f => ` + "`" + `<tr>
-          <td class="mono">${f.id}</td>
-          <td><div>${f.original_filename}</div><div class="mono" style="color:var(--muted);font-size:11px">${f.object_key}</div></td>
-          <td><strong style="text-transform:uppercase">${f.provider}</strong> / ${f.bucket}</td>
-          <td><div>${f.mime_type}</div><div style="color:var(--muted);font-size:12px">${fmtBytes(f.actual_size_bytes || f.size_bytes)}</div></td>
-          <td>${f.visibility}</td>
-          <td><span class="badge st-${f.status}">${f.status}</span></td>
+          <td class="mono">${escHTML(f.id)}</td>
+          <td><div>${escHTML(f.original_filename)}</div><div class="mono" style="color:var(--muted);font-size:11px">${escHTML(f.object_key)}</div></td>
+          <td><strong style="text-transform:uppercase">${escHTML(f.provider)}</strong> / ${escHTML(f.bucket)}</td>
+          <td><div>${escHTML(f.mime_type)}</div><div style="color:var(--muted);font-size:12px">${fmtBytes(f.actual_size_bytes || f.size_bytes)}</div></td>
+          <td>${escHTML(f.visibility)}</td>
+          <td><span class="badge st-${escHTML(f.status)}">${escHTML(f.status)}</span></td>
           <td style="display:flex;gap:6px;flex-wrap:wrap">
-            ${f.status === "READY" ? ` + "`<button class=\"btn-secondary btn-sm\" onclick=\"openFileURL('${f.id}')\">Lấy URL</button>`" + ` : ""}
-            ${f.status !== "DELETED" ? ` + "`<button class=\"btn-danger btn-sm\" onclick=\"deleteFile('${f.id}')\">Xóa</button>`" + ` : ""}
+            ${f.status === "READY" ? ` + "`<button class=\"btn-secondary btn-sm\" data-action=\"open\" data-id=\"${escHTML(f.id)}\">Lấy URL</button>`" + ` : ""}
+            ${f.status !== "DELETED" ? ` + "`<button class=\"btn-danger btn-sm\" data-action=\"delete\" data-id=\"${escHTML(f.id)}\">Xóa</button>`" + ` : ""}
           </td>
         </tr>` + "`" + `).join("");
       } catch (e) { toast("Lỗi tải files: " + e.message); }
     }
 
+    document.getElementById("files-tbody").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-action][data-id]");
+      if (!btn) return;
+      if (btn.dataset.action === "open") openFileURL(btn.dataset.id);
+      if (btn.dataset.action === "delete") deleteFile(btn.dataset.id);
+    });
+
     async function openFileURL(id) {
       try {
         const res = await apiFetch("/api/v1/files/" + encodeURIComponent(id) + "/url");
-        window.open(res.url, "_blank");
+        window.open(res.url, "_blank", "noopener,noreferrer");
       } catch (e) { toast("Lỗi lấy URL: " + e.message); }
     }
 
@@ -370,24 +386,30 @@ const consoleHTML = `<!DOCTYPE html>
           const fieldsHTML = meta.fields.map(f => {
             const val = (p.config && p.config[f.key]) || "";
             return ` + "`" + `<div class="form-group">
-              <label>${f.label}</label>
-              <input id="prov-${p.provider}-${f.key}" type="${f.secret ? "password" : "text"}" value="${val.replace(/"/g, "&quot;")}" placeholder="${f.secret ? "Nhập secret mới (để trống nếu giữ nguyên)" : ""}" />
+              <label>${escHTML(f.label)}</label>
+              <input id="prov-${escHTML(p.provider)}-${escHTML(f.key)}" type="${f.secret ? "password" : "text"}" value="${escHTML(val)}" placeholder="${f.secret ? "Nhập secret mới (để trống nếu giữ nguyên)" : ""}" />
             </div>` + "`" + `;
           }).join("");
           return ` + "`" + `<div class="provider-card">
             <div class="provider-head">
-              <div class="provider-title">${meta.title}</div>
+              <div class="provider-title">${escHTML(meta.title)}</div>
               <div style="display:flex;gap:14px">
-                <label class="toggle-row"><input id="prov-${p.provider}-enabled" type="checkbox" ${p.enabled ? "checked" : ""} /><span>Bật</span></label>
-                <label class="toggle-row"><input id="prov-${p.provider}-default" type="checkbox" ${p.is_default ? "checked" : ""} /><span>Mặc định</span></label>
+                <label class="toggle-row"><input id="prov-${escHTML(p.provider)}-enabled" type="checkbox" ${p.enabled ? "checked" : ""} /><span>Bật</span></label>
+                <label class="toggle-row"><input id="prov-${escHTML(p.provider)}-default" type="checkbox" ${p.is_default ? "checked" : ""} /><span>Mặc định</span></label>
               </div>
             </div>
             ${fieldsHTML}
-            <button class="btn-primary" style="width:100%" onclick="saveProvider('${p.provider}')">Lưu &amp; Hot-Reload ${p.provider.toUpperCase()}</button>
+            <button class="btn-primary" style="width:100%" data-save-provider="${escHTML(p.provider)}">Lưu &amp; Hot-Reload ${escHTML(p.provider.toUpperCase())}</button>
           </div>` + "`" + `;
         }).join("");
       } catch (e) { toast("Lỗi tải storage providers: " + e.message); }
     }
+
+    document.getElementById("provider-grid").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-save-provider]");
+      if (!btn) return;
+      saveProvider(btn.dataset.saveProvider);
+    });
 
     async function saveProvider(name) {
       const meta = PROVIDER_META[name];

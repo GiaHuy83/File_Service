@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,4 +187,304 @@ func TestFileService_R2AndSupabaseCoexistenceAndConfirmFlow(t *testing.T) {
 	if cleanRes.Scanned != 1 || cleanRes.Expired != 1 {
 		t.Fatalf("unexpected cleanup result: %+v", cleanRes)
 	}
+}
+
+type orderRecordingRepo struct {
+	*memory.Store
+	mu     sync.Mutex
+	events []string
+	skip   bool
+}
+
+func (r *orderRecordingRepo) MarkExpired(ctx context.Context, id string) (bool, error) {
+	r.mu.Lock()
+	r.events = append(r.events, "mark_expired")
+	skip := r.skip
+	r.mu.Unlock()
+	if skip {
+		return false, nil
+	}
+	return r.Store.MarkExpired(ctx, id)
+}
+
+func TestFileService_ConfirmRejectsBlankMIMEOversizeAndZeroByte(t *testing.T) {
+	var headSize atomic.Int64
+	var headType atomic.Value
+	var deleteCalls atomic.Int32
+	headType.Store("")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			if ct := headType.Load().(string); ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			w.Header().Set("Content-Length", itoa64(headSize.Load()))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			deleteCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	repo := memory.New()
+	reg := storage.NewRegistry("r2")
+	ad, err := r2.New(r2.Config{
+		Endpoint:        srv.URL,
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		Bucket:          "assets",
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("r2.New: %v", err)
+	}
+	_ = reg.Register(ad)
+	val := domain.NewValidator([]string{"image/png"}, 1024)
+	svc := service.NewFileService(repo, reg, val, 15*time.Minute, time.Hour, nil)
+	ctx := context.Background()
+
+	// 1. Blank Content-Type + oversized upload must fail and delete the blob.
+	up1, err := svc.PresignUpload(ctx, domain.PresignUploadRequest{
+		Filename:   "big.png",
+		MIMEType:   "image/png",
+		SizeBytes:  100,
+		Visibility: domain.VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatalf("PresignUpload 1: %v", err)
+	}
+	headSize.Store(5000)
+	if _, err := svc.ConfirmUpload(ctx, up1.FileID); !errors.Is(err, domain.ErrMetadataMismatch) {
+		t.Fatalf("expected ErrMetadataMismatch for oversized blank Content-Type, got %v", err)
+	}
+	if deleteCalls.Load() != 1 {
+		t.Fatalf("expected rejected oversized blob to be deleted, got %d", deleteCalls.Load())
+	}
+
+	// 2. Zero-byte upload must fail and NOT fall back to rec.SizeBytes.
+	up2, err := svc.PresignUpload(ctx, domain.PresignUploadRequest{
+		Filename:   "empty.png",
+		MIMEType:   "image/png",
+		SizeBytes:  100,
+		Visibility: domain.VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatalf("PresignUpload 2: %v", err)
+	}
+	headSize.Store(0)
+	if _, err := svc.ConfirmUpload(ctx, up2.FileID); !errors.Is(err, domain.ErrMetadataMismatch) {
+		t.Fatalf("expected ErrMetadataMismatch for 0-byte upload, got %v", err)
+	}
+	if deleteCalls.Load() != 2 {
+		t.Fatalf("expected rejected 0-byte blob to be deleted, got %d", deleteCalls.Load())
+	}
+}
+
+func TestFileService_InvalidBucketRejected(t *testing.T) {
+	repo := memory.New()
+	reg := storage.NewRegistry("r2")
+	ad, _ := r2.New(r2.Config{
+		Endpoint:        "https://example.r2.cloudflarestorage.com",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		Bucket:          "assets",
+	}, nil)
+	_ = reg.Register(ad)
+	svc := service.NewFileService(repo, reg, domain.NewValidator([]string{"image/png"}, 1024), 15*time.Minute, time.Hour, nil)
+
+	for _, bad := range []string{"../secret", "UPPER", "a/b", "a", "bucket with space"} {
+		_, err := svc.PresignUpload(context.Background(), domain.PresignUploadRequest{
+			Filename:  "a.png",
+			MIMEType:  "image/png",
+			SizeBytes: 100,
+			Bucket:    bad,
+		})
+		if !errors.Is(err, domain.ErrInvalidInput) {
+			t.Fatalf("bucket %q: expected ErrInvalidInput, got %v", bad, err)
+		}
+	}
+}
+
+func TestFileService_ConcurrentConfirmIdempotent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Content-Length", "128")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	repo := memory.New()
+	reg := storage.NewRegistry("r2")
+	ad, _ := r2.New(r2.Config{
+		Endpoint:        srv.URL,
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		Bucket:          "assets",
+	}, srv.Client())
+	_ = reg.Register(ad)
+	svc := service.NewFileService(repo, reg, domain.NewValidator([]string{"image/png"}, 1024), 15*time.Minute, time.Hour, nil)
+
+	up, err := svc.PresignUpload(context.Background(), domain.PresignUploadRequest{
+		Filename:  "ok.png",
+		MIMEType:  "image/png",
+		SizeBytes: 128,
+	})
+	if err != nil {
+		t.Fatalf("PresignUpload: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec, err := svc.ConfirmUpload(context.Background(), up.FileID)
+			if err == nil && rec.Status != domain.StatusReady {
+				err = errors.New("expected READY status")
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent ConfirmUpload failed: %v", err)
+		}
+	}
+}
+
+func TestFileService_CleanupMarksExpiredBeforeDeleteAndSkipsLostRace(t *testing.T) {
+	base := memory.New()
+	repo := &orderRecordingRepo{Store: base}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			repo.mu.Lock()
+			repo.events = append(repo.events, "delete_object")
+			repo.mu.Unlock()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	reg := storage.NewRegistry("r2")
+	ad, _ := r2.New(r2.Config{
+		Endpoint:        srv.URL,
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		Bucket:          "assets",
+	}, srv.Client())
+	_ = reg.Register(ad)
+	svc := service.NewFileService(repo, reg, domain.NewValidator([]string{"image/png"}, 1024), 15*time.Minute, time.Hour, nil)
+	ctx := context.Background()
+
+	_ = base.CreateFile(ctx, &domain.FileRecord{
+		ID:        "fil_old_1",
+		Provider:  "r2",
+		Bucket:    "assets",
+		ObjectKey: "default/2025/01/a.png",
+		MIMEType:  "image/png",
+		SizeBytes: 100,
+		Status:    domain.StatusPending,
+		CreatedAt: time.Now().UTC().Add(-48 * time.Hour),
+		UpdatedAt: time.Now().UTC().Add(-48 * time.Hour),
+	})
+
+	if _, err := svc.CleanupPending(ctx, 24*time.Hour); err != nil {
+		t.Fatalf("CleanupPending: %v", err)
+	}
+	if len(repo.events) != 2 || repo.events[0] != "mark_expired" || repo.events[1] != "delete_object" {
+		t.Fatalf("expected [mark_expired delete_object], got %v", repo.events)
+	}
+
+	// Simulate losing the race to a concurrent ConfirmUpload: MarkExpired returns false.
+	repo.mu.Lock()
+	repo.events = nil
+	repo.skip = true
+	repo.mu.Unlock()
+	_ = base.CreateFile(ctx, &domain.FileRecord{
+		ID:        "fil_old_2",
+		Provider:  "r2",
+		Bucket:    "assets",
+		ObjectKey: "default/2025/01/b.png",
+		MIMEType:  "image/png",
+		SizeBytes: 100,
+		Status:    domain.StatusPending,
+		CreatedAt: time.Now().UTC().Add(-48 * time.Hour),
+		UpdatedAt: time.Now().UTC().Add(-48 * time.Hour),
+	})
+	res, err := svc.CleanupPending(ctx, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("CleanupPending race: %v", err)
+	}
+	if res.Expired != 0 {
+		t.Fatalf("expected 0 expired when race lost, got %+v", res)
+	}
+	if len(repo.events) != 1 || repo.events[0] != "mark_expired" {
+		t.Fatalf("expected cloud delete to be skipped when race lost, got %v", repo.events)
+	}
+}
+
+func TestFileService_SaveProviderConfigValidatesAndUnregisterClearsDefault(t *testing.T) {
+	repo := memory.New()
+	reg := storage.NewRegistry("r2")
+	svc := service.NewFileService(repo, reg, domain.NewValidator([]string{"image/png"}, 1024), 15*time.Minute, time.Hour, nil)
+	ctx := context.Background()
+
+	// Invalid enabled config must fail and NOT be written to repo.
+	err := svc.SaveProviderConfig(ctx, "supabase", true, true, map[string]string{
+		"project_url":      "not-a-url",
+		"service_role_key": "srk",
+		"bucket":           "media",
+	})
+	if !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid supabase url, got %v", err)
+	}
+	if _, getErr := repo.GetProviderConfig(ctx, "supabase"); !errors.Is(getErr, domain.ErrProviderNotFound) {
+		t.Fatalf("invalid config must not persist to repo, got %v", getErr)
+	}
+
+	// Valid R2 enabled as default, then disabled -> default must clear.
+	if err := svc.SaveProviderConfig(ctx, "r2", true, true, map[string]string{
+		"account_id":        "acc1",
+		"access_key_id":     "ak1",
+		"secret_access_key": "sk1",
+		"bucket":            "media",
+	}); err != nil {
+		t.Fatalf("SaveProviderConfig enable r2: %v", err)
+	}
+	if svc.DefaultProvider() != "r2" {
+		t.Fatalf("expected default r2, got %q", svc.DefaultProvider())
+	}
+	if err := svc.SaveProviderConfig(ctx, "r2", false, false, nil); err != nil {
+		t.Fatalf("SaveProviderConfig disable r2: %v", err)
+	}
+	if svc.DefaultProvider() != "" {
+		t.Fatalf("expected empty default after disabling sole provider, got %q", svc.DefaultProvider())
+	}
+}
+
+func itoa64(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
 }
